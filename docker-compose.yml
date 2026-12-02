@@ -13,6 +13,7 @@ services:
       - NODE_VERSION=22.22.0
       - YARN_VERSION=1.22.22
       - MDC_CONFIG_PATH=/config/config.json
+      - OPENAI_API_KEY=${OPENAI_API_KEY}
       - OPENSSL_CONF=/etc/openssl.cnf
     volumes:
       - ${MDC_AV_PATH}:/AV
