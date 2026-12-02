@@ -14,6 +14,9 @@ services:
       - YARN_VERSION=1.22.22
       - MDC_CONFIG_PATH=/config/config.json
       - OPENAI_API_KEY=${OPENAI_API_KEY}
+      - HTTP_PROXY=${HTTP_PROXY}
+      - HTTPS_PROXY=${HTTPS_PROXY}
+      - NO_PROXY=${NO_PROXY}
       - OPENSSL_CONF=/etc/openssl.cnf
     volumes:
       - ${MDC_AV_PATH}:/AV
