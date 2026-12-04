@@ -7,7 +7,10 @@ Works around two silent-failure modes of mdcng v1.36.0:
    expected row (e.g. no genres or no seller row on FC2 pages), mdcng's
    parser returns no actors. This fixer re-reads the detail page with
    label-based extraction and fills <actor> (+ tag/genre) into the NFO,
-   mapping names through mdcng's mapping_actor.xml (zh_cn).
+   mapping names through mdcng's mapping_actor.xml (zh_cn). NFOs scraped
+   from other sources carry no JavDB detail link; for those the fixer
+   searches JavDB by code (exact canonical match only, 7-day NA cache,
+   per-round circuit breaker) to find the detail page first.
 
 2. Silent translation failure: mdcng leaves title/plot in Japanese when its
    translation call fails (upstream no-response, or Gemini
@@ -276,6 +279,99 @@ def fill_actors(text, names):
     return new
 
 
+# ---------- JavDB search by code (for NFOs without a JavDB detail link) ----------
+
+def canonical_code(code):
+    """Canonical form for exact code comparison: uppercase, [_ ] -> '-',
+    leading zeros stripped from purely numeric segments, FC2-PPV-n -> FC2-n.
+    Near misses (STAR-981 vs STARS-981) stay distinct."""
+    c = re.sub(r"[_\s]+", "-", (code or "").strip().upper())
+    c = re.sub(r"^FC2-PPV-(\d+)$", r"FC2-\1", c)
+    parts = []
+    for seg in c.split("-"):
+        if seg.isdigit():
+            seg = seg.lstrip("0") or "0"
+        parts.append(seg)
+    return "-".join(parts)
+
+
+def query_variants(num):
+    """Search queries to try in order: as-is, FC2 de-PPV, underscore->hyphen."""
+    out = []
+    for q in (num,
+              re.sub(r"^FC2-PPV-(\d+)$", r"FC2-\1", num or "", flags=re.I),
+              (num or "").replace("_", "-")):
+        q = (q or "").strip()
+        if q and q not in out:
+            out.append(q)
+    return out[:3]
+
+
+def parse_search_results(html):
+    """Extract (vid, code) pairs from a JavDB search results page."""
+    pairs = re.findall(r'href="/v/([A-Za-z0-9]+)"[^>]*>.*?<strong>([^<]+)</strong>',
+                       html or "", re.S)
+    out, seen = [], set()
+    for vid, code in pairs:
+        if vid not in seen:
+            seen.add(vid)
+            out.append((vid, code.strip()))
+    return out
+
+
+class SearchFailed(Exception):
+    pass
+
+
+class ActorSearcher:
+    """JavDB code search with a per-round circuit breaker: 3 consecutive
+    failed search requests (HTTP error / login wall) stop actor search for
+    the rest of the round; translation work is unaffected."""
+
+    def __init__(self, base, cookie):
+        self.base = base
+        self.cookie = cookie
+        self.consecutive_failures = 0
+        self.tripped = False
+
+    def _search_once(self, query):
+        url = f"{self.base}/search?q={urllib.parse.quote(query)}&f=all"
+        html = fetch(url, self.cookie)
+        if "Just a moment" in html or 'type="password"' in html:
+            raise SearchFailed("login wall / bot check page")
+        return parse_search_results(html)
+
+    def search(self, num):
+        """Return (vid, status): status is hit / na / failed / tripped.
+        Only an exact canonical code match counts as a hit."""
+        if self.tripped:
+            return None, "tripped"
+        target = canonical_code(num)
+        for q in query_variants(num):
+            try:
+                results = self._search_once(q)
+            except Exception as e:
+                self.consecutive_failures += 1
+                log("actor search failed:", num, str(e)[:120])
+                if self.consecutive_failures >= 3:
+                    self.tripped = True
+                    log("actor search circuit open: 3 consecutive failures,"
+                        " skip actor search this round")
+                return None, "failed"
+            self.consecutive_failures = 0
+            time.sleep(2)
+            for vid, code in results:
+                if canonical_code(code) == target:
+                    return vid, "hit"
+        return None, "na"
+
+
+def search_javdb(base, cookie, num):
+    """One-off exact-match JavDB search; returns vid or None."""
+    vid, _status = ActorSearcher(base, cookie).search(num)
+    return vid
+
+
 # ---------- Round ----------
 
 def round_once():
@@ -289,6 +385,7 @@ def round_once():
     now = time.time()
     stats = {"actor_fixed": 0, "title_fixed": 0, "plot_fixed": 0, "na": 0, "fail": 0}
     fixed_list = []
+    searcher = ActorSearcher(base, cookie)
 
     for d in DIRS:
         if not os.path.isdir(d):
@@ -312,8 +409,29 @@ def round_once():
                 if "<actor>" not in new_text:
                     site = field(new_text, "website")
                     m = re.search(r"javdb[^/]*/v/([A-Za-z0-9]+)", site)
-                    if m:
-                        vid = m.group(1)
+                    vid = m.group(1) if m else None
+                    if not vid and num:
+                        # No JavDB detail link in the NFO: find one by code
+                        # search (exact canonical match only), cached 7 days.
+                        qkey = "actorq:" + canonical_code(num)
+                        qent = st.get(qkey) or {}
+                        if qent.get("vid"):
+                            vid = qent["vid"]
+                        elif qent.get("na") and now - qent.get("ts", 0) < NA_RECHECK_DAYS * 86400:
+                            vid = None  # searched recently, still no match
+                        else:
+                            vid2, status = searcher.search(num)
+                            if status == "hit":
+                                st[qkey] = {"vid": vid2, "ts": now}
+                                vid = vid2
+                                log("actor search hit", num)
+                            elif status == "na":
+                                st[qkey] = {"na": True, "ts": now}
+                                stats["na"] += 1
+                                log("actor search na", num)
+                            elif status == "failed":
+                                stats["fail"] += 1  # no NA cache on failure
+                    if vid:
                         ent = st.get("actor:" + vid) or {}
                         if not (ent.get("na") and now - ent.get("ts", 0) < NA_RECHECK_DAYS * 86400):
                             try:
