@@ -12,7 +12,7 @@ Works around two silent-failure modes of mdcng v1.36.0:
 2. Silent translation failure: mdcng leaves title/plot in Japanese when its
    translation call fails (upstream no-response, or Gemini
    content_filter: PROHIBITED_CONTENT on explicit plots). This fixer detects
-   still-Japanese title/plot text and re-translates via Gemini
+   still-Japanese (kana-bearing) title/plot text and re-translates via Gemini
    (native generateContent with safetySettings BLOCK_NONE), writing
    title/sorttitle/plot/outline back while preserving
    originaltitle/originalplot.
@@ -176,6 +176,42 @@ def title_body(title, num):
     return t
 
 
+def _kana_trigger(s):
+    k, ratio = jp_ratio(s)
+    return k >= 4 and ratio > 0.3
+
+
+def title_needs_translation(tb, ob):
+    """Only genuinely-Japanese titles: kana-bearing title body, or an empty
+    title whose originaltitle body is kana-bearing. A Chinese title that
+    merely equals originaltitle is already translated — do not re-translate
+    (that only rewords it and burns quota)."""
+    if _kana_trigger(tb):
+        return True
+    if not (tb or "").strip() and _kana_trigger(ob):
+        return True
+    return False
+
+
+def trunc(s, n=36):
+    s = re.sub(r"\s+", " ", (s or "").strip())
+    return s if len(s) <= n else s[:n - 1] + "…"
+
+
+def build_pushover_message(stats, details):
+    head = (f"mdc 元数据补漏本轮修复 {len(details)} 项"
+            f"（演员 {stats['actor_fixed']}、标题 {stats['title_fixed']}、简介 {stats['plot_fixed']}）")
+    shown = details[:3]
+    while True:
+        lines = [head] + shown
+        if len(details) > len(shown):
+            lines.append(f"…等共 {len(details)} 项（其余见日志）")
+        msg = "\n".join(lines)
+        if len(msg) <= 900 or not shown:
+            return msg
+        shown = shown[:-1]
+
+
 # ---------- Translation ----------
 
 class Translator:
@@ -293,7 +329,7 @@ def round_once():
                                     if mn not in seen:
                                         seen.add(mn); mapped.append(mn)
                                 new_text = fill_actors(new_text, mapped)
-                                changed.append("演员 " + "、".join(mapped))
+                                changed.append("演员：" + trunc("、".join(mapped), 60))
                                 stats["actor_fixed"] += 1
                                 st["actor:" + vid] = {"na": False, "ts": now}
                             elif na:
@@ -305,24 +341,28 @@ def round_once():
                 fkey = "tr:" + path
                 ent = st.get(fkey) or {}
                 retry_ok = now - ent.get("fail_ts", 0) >= FAIL_RETRY_HOURS * 3600
-                if retry_ok:
-                    title = field(new_text, "title")
-                    otitle = field(new_text, "originaltitle")
-                    tb, ob = title_body(title, num), title_body(otitle, num)
-                    k, ratio = jp_ratio(tb)
-                    need_title = bool(tb) and ((k >= 4 and ratio > 0.3) or (ob and tb == ob))
-                    plot = field(new_text, "plot")
-                    pk, pratio = jp_ratio(plot)
-                    need_plot = bool(plot) and pk >= 20 and pratio > 0.3
+                title = field(new_text, "title")
+                otitle = field(new_text, "originaltitle")
+                tb, ob = title_body(title, num), title_body(otitle, num)
+                need_title = title_needs_translation(tb, ob)
+                title_src = tb if tb.strip() else ob
+                plot = field(new_text, "plot")
+                pk, pratio = jp_ratio(plot)
+                need_plot = bool(plot) and pk >= 20 and pratio > 0.3
+                if not need_title and not need_plot:
+                    # No longer needs translation (e.g. stale failure cache
+                    # from the old title==originaltitle trigger): drop it.
+                    st.pop(fkey, None)
+                elif retry_ok:
                     failed = False
                     if need_title:
-                        zh = tr.translate(tb)
+                        zh = tr.translate(title_src)
                         time.sleep(4)
                         if zh:
                             full = f"{num} {zh}" if num else zh
                             new_text = set_cdata(new_text, "title", full)
                             new_text = set_cdata(new_text, "sorttitle", full)
-                            changed.append("标题")
+                            changed.append(f"标题：{trunc(title_src)} → {trunc(zh)}")
                             stats["title_fixed"] += 1
                         else:
                             failed = True
@@ -334,7 +374,7 @@ def round_once():
                                 new_text = set_cdata(new_text, "originalplot", plot)
                             new_text = set_cdata(new_text, "plot", zh)
                             new_text = set_cdata(new_text, "outline", zh)
-                            changed.append("简介")
+                            changed.append("简介：已译（原文保留）")
                             stats["plot_fixed"] += 1
                         else:
                             failed = True
@@ -342,21 +382,20 @@ def round_once():
                         st[fkey] = {"fail_ts": now}
                         stats["fail"] += 1
                         log("translate failed (retry in 24h):", num or fn)
-                    elif fkey in st:
-                        del st[fkey]
+                    else:
+                        st.pop(fkey, None)
 
                 if new_text != text:
                     backup_once(path, text)
                     write_nfo(path, new_text)
-                    log("fixed", num or fn, ":", ", ".join(changed))
-                    fixed_list.append(f"{num or fn}：补{'、'.join(changed)}")
+                    log("fixed", num or fn, ":", "；".join(changed))
+                    for body in changed:
+                        fixed_list.append(f"{num or fn} {body}")
 
     save_state(st)
     log("round done:", stats)
     if fixed_list:
-        head = "\n".join(fixed_list[:20])
-        more = f"\n…等共 {len(fixed_list)} 项" if len(fixed_list) > 20 else ""
-        pushover(f"mdc 元数据补漏本轮修复 {len(fixed_list)} 项（演员 {stats['actor_fixed']}、标题 {stats['title_fixed']}、简介 {stats['plot_fixed']}）：\n{head}{more}")
+        pushover(build_pushover_message(stats, fixed_list))
 
 
 def main():
