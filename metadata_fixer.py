@@ -235,6 +235,7 @@ def round_once():
     st = load_state()
     now = time.time()
     stats = {"actor_fixed": 0, "title_fixed": 0, "plot_fixed": 0, "na": 0, "fail": 0}
+    fixed_list = []
 
     for d in DIRS:
         if not os.path.isdir(d):
@@ -331,10 +332,14 @@ def round_once():
                     backup_once(path, text)
                     write_nfo(path, new_text)
                     log("fixed", num or fn, ":", ", ".join(changed))
-                    pushover(f"{num or fn}：补{'、'.join(changed)}")
+                    fixed_list.append(f"{num or fn}：补{'、'.join(changed)}")
 
     save_state(st)
     log("round done:", stats)
+    if fixed_list:
+        head = "\n".join(fixed_list[:20])
+        more = f"\n…等共 {len(fixed_list)} 项" if len(fixed_list) > 20 else ""
+        pushover(f"mdc 元数据补漏本轮修复 {len(fixed_list)} 项（演员 {stats['actor_fixed']}、标题 {stats['title_fixed']}、简介 {stats['plot_fixed']}）：\n{head}{more}")
 
 
 def main():
