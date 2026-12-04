@@ -33,9 +33,9 @@ services:
     labels:
       - "com.centurylinklabs.watchtower.enable=true"
 
-  actor-fixer:
-    image: python:3.12-alpine
-    container_name: mdc-actor-fixer
+  metadata-fixer:
+    image: ghcr.io/nj106/mdc-metadata-fixer:latest
+    container_name: mdc-metadata-fixer
     environment:
       - TZ=${TZ}
       - MDCNG_API=http://10.10.10.50:9207
@@ -52,12 +52,11 @@ services:
       - ${MDC_PORN_GIRL_PATH}:/porn_girl
       - ${MDC_PORN_TRAN_PATH}:/porn_tran
       - ${MDC_CONFIG_HOST_PATH}:/config:ro
-      - actor_fixer_state:/state
-    command: ["sh", "-c", "wget -qO /tmp/actor_fixer.py https://raw.githubusercontent.com/nj106/mdc-ng/main/actor_fixer.py && exec python3 /tmp/actor_fixer.py"]
+      - metadata_fixer_state:/state
     restart: unless-stopped
     labels:
       - "com.centurylinklabs.watchtower.enable=true"
 
 volumes:
-  actor_fixer_state:
-    name: actor_fixer_state
+  metadata_fixer_state:
+    name: metadata_fixer_state

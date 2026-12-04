@@ -1,0 +1,354 @@
+#!/usr/bin/env python3
+"""mdcng metadata fixer sidecar.
+
+Works around two silent-failure modes of mdcng v1.36.0:
+
+1. JavDB actor drop: when a JavDB detail page's info panel is missing an
+   expected row (e.g. no genres or no seller row on FC2 pages), mdcng's
+   parser returns no actors. This fixer re-reads the detail page with
+   label-based extraction and fills <actor> (+ tag/genre) into the NFO,
+   mapping names through mdcng's mapping_actor.xml (zh_cn).
+
+2. Silent translation failure: mdcng leaves title/plot in Japanese when its
+   translation call fails (upstream no-response, or Gemini
+   content_filter: PROHIBITED_CONTENT on explicit plots). This fixer detects
+   still-Japanese title/plot text and re-translates via Gemini
+   (native generateContent with safetySettings BLOCK_NONE), writing
+   title/sorttitle/plot/outline back while preserving
+   originaltitle/originalplot.
+
+Runs hourly. State (N/A actors, failed translations) is cached in /state
+so confirmed-N/A pages and hard failures are not retried every round.
+
+Env: MDCNG_API, LIBRARY_DIRS, MAPPING_FILE, STATE_FILE, INTERVAL,
+     PUSHOVER_TOKEN/PUSHOVER_USER (optional), HTTP(S)_PROXY.
+"""
+import json, os, re, sys, time, urllib.request, urllib.error, urllib.parse
+import xml.etree.ElementTree as ET
+
+API = os.environ.get("MDCNG_API", "http://10.10.10.50:9207")
+DIRS = [d for d in os.environ.get("LIBRARY_DIRS", "/AV,/FC2,/porn_girl,/porn_tran").split(",") if d]
+MAPPING = os.environ.get("MAPPING_FILE", "/config/data/mapping_actor.xml")
+STATE = os.environ.get("STATE_FILE", "/state/state.json")
+INTERVAL = int(os.environ.get("INTERVAL", "3600"))
+UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+      "(KHTML, like Gecko) Chrome/131.0 Safari/537.36")
+NA_RECHECK_DAYS = 7
+FAIL_RETRY_HOURS = 24
+
+KANA = re.compile(r"[぀-ヿ]")
+HAN = re.compile(r"[一-鿿]")
+
+
+def log(*a):
+    print(time.strftime("%Y-%m-%d %H:%M:%S"), *a, flush=True)
+
+
+def opener():
+    proxy = os.environ.get("HTTPS_PROXY") or os.environ.get("https_proxy") or ""
+    handlers = []
+    if proxy:
+        handlers.append(urllib.request.ProxyHandler({"http": proxy, "https": proxy}))
+    return urllib.request.build_opener(*handlers)
+
+
+OP = opener()
+
+
+def fetch(url, cookie=None, timeout=30):
+    headers = {"User-Agent": UA}
+    if cookie:
+        headers["Cookie"] = cookie
+    req = urllib.request.Request(url, headers=headers)
+    with OP.open(req, timeout=timeout) as r:
+        return r.read().decode("utf-8", "replace")
+
+
+def api_get(path):
+    with urllib.request.urlopen(API + path, timeout=20) as r:
+        return json.load(r)
+
+
+def load_mapping():
+    out = {}
+    try:
+        tree = ET.parse(MAPPING)
+    except Exception as e:
+        log("mapping load failed:", e)
+        return out
+    for a in tree.getroot().iter("a"):
+        zh = a.get("zh_cn") or a.get("jp") or ""
+        if not zh:
+            continue
+        for name in (a.get("keyword") or "").split(","):
+            name = name.strip()
+            if name:
+                out.setdefault(name, zh)
+        if a.get("jp"):
+            out.setdefault(a.get("jp"), zh)
+    return out
+
+
+def load_state():
+    try:
+        return json.load(open(STATE))
+    except Exception:
+        return {}
+
+
+def save_state(st):
+    os.makedirs(os.path.dirname(STATE), exist_ok=True)
+    tmp = STATE + ".tmp"
+    json.dump(st, open(tmp, "w"), ensure_ascii=False)
+    os.replace(tmp, STATE)
+
+
+def pushover(msg):
+    tok, user = os.environ.get("PUSHOVER_TOKEN"), os.environ.get("PUSHOVER_USER")
+    if not tok or not user:
+        return
+    try:
+        data = urllib.parse.urlencode({"token": tok, "user": user, "message": msg}).encode()
+        urllib.request.urlopen("https://api.pushover.net/1/messages.json", data=data, timeout=15)
+    except Exception as e:
+        log("pushover failed:", e)
+
+
+# ---------- NFO helpers ----------
+
+def field(text, tag):
+    m = re.search(rf"<{tag}><!\[CDATA\[(.*?)\]\]></{tag}>", text, re.S)
+    if m:
+        return m.group(1)
+    m = re.search(rf"<{tag}>([^<]*)</{tag}>", text)
+    return m.group(1) if m else ""
+
+
+def set_cdata(text, tag, value):
+    pat = re.compile(rf"(<{tag}><!\[CDATA\[).*?(\]\]></{tag}>)", re.S)
+    if pat.search(text):
+        return pat.sub(lambda m: m.group(1) + value + m.group(2), text, count=1)
+    pat2 = re.compile(rf"<{tag}/>|<{tag}>[^<]*</{tag}>")
+    return pat2.sub(f"<{tag}><![CDATA[{value}]]></{tag}>", text, count=1)
+
+
+def backup_once(path, text):
+    bak = f"{path}.bak-{time.strftime('%Y%m%d')}"
+    if not os.path.exists(bak):
+        with open(bak, "w", encoding="utf-8") as f:
+            f.write(text)
+
+
+def write_nfo(path, text):
+    tmp = path + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        f.write(text)
+    os.replace(tmp, path)
+
+
+def jp_ratio(s):
+    k = len(KANA.findall(s or ""))
+    h = len(HAN.findall(s or ""))
+    return k, (k / (k + h)) if (k + h) else 0.0
+
+
+def title_body(title, num):
+    t = (title or "").strip()
+    if num and t.startswith(num):
+        t = t[len(num):].strip()
+    return t
+
+
+# ---------- Translation ----------
+
+class Translator:
+    def __init__(self):
+        sys_cfg = api_get("/api/config/system")
+        self.key = sys_cfg.get("openai_key") or ""
+        self.model = sys_cfg.get("openai_model") or "gemini-3.5-flash-lite"
+
+    def translate(self, text):
+        """Return translated text or None (blocked/failed)."""
+        if not self.key or not text.strip():
+            return None
+        url = (f"https://generativelanguage.googleapis.com/v1beta/models/"
+               f"{self.model}:generateContent")
+        body = {
+            "contents": [{"parts": [{"text":
+                "将以下日文翻译成简体中文，只输出译文，不要任何解释或引号：\n" + text}]}],
+            "safetySettings": [
+                {"category": c, "threshold": "BLOCK_NONE"} for c in (
+                    "HARM_CATEGORY_HARASSMENT", "HARM_CATEGORY_HATE_SPEECH",
+                    "HARM_CATEGORY_SEXUALLY_EXPLICIT", "HARM_CATEGORY_DANGEROUS_CONTENT")],
+            "generationConfig": {"temperature": 0.2},
+        }
+        req = urllib.request.Request(url, data=json.dumps(body).encode(),
+                                     headers={"Content-Type": "application/json",
+                                              "x-goog-api-key": self.key}, method="POST")
+        try:
+            with OP.open(req, timeout=60) as r:
+                d = json.load(r)
+        except Exception as e:
+            log("translate request failed:", str(e)[:160])
+            return None
+        cands = d.get("candidates") or []
+        if not cands:
+            log("translate blocked (no candidates):", str(d.get("promptFeedback"))[:160])
+            return None
+        c0 = cands[0]
+        if c0.get("finishReason") not in (None, "STOP"):
+            log("translate finishReason:", c0.get("finishReason"))
+            return None
+        parts = ((c0.get("content") or {}).get("parts")) or []
+        out = "".join(p.get("text", "") for p in parts).strip()
+        return out or None
+
+
+# ---------- Actor fix ----------
+
+def extract_actors(html):
+    names = re.findall(r'class="actor-(?:female|male)"[^>]*>([^<]+)</a>', html)
+    i = html.find("演員:")
+    na = i >= 0 and "N/A" in html[i:i + 200]
+    return [n.strip() for n in names if n.strip()], na
+
+
+def fill_actors(text, names):
+    blocks = "".join(
+        f"  <actor>\n    <name>{n}</name>\n    <type>Actor</type>\n  </actor>\n" for n in names)
+    tags = "".join(f"  <tag>{n}</tag>\n" for n in names)
+    genres = "".join(f"  <genre>{n}</genre>\n" for n in names)
+    new = text.replace("  <tag>", blocks + tags + "  <tag>", 1)
+    new = new.replace("  <genre>", genres + "  <genre>", 1)
+    return new
+
+
+# ---------- Round ----------
+
+def round_once():
+    prov = api_get("/api/config/provider")
+    jcfg = prov["configs"]["Javdb"]
+    cookie = jcfg.get("cookies") or ""
+    base = (jcfg.get("base_url") or "https://javdb.com").rstrip("/")
+    mapping = load_mapping()
+    tr = Translator()
+    st = load_state()
+    now = time.time()
+    stats = {"actor_fixed": 0, "title_fixed": 0, "plot_fixed": 0, "na": 0, "fail": 0}
+
+    for d in DIRS:
+        if not os.path.isdir(d):
+            continue
+        for root, _dirs, files in os.walk(d):
+            for fn in sorted(files):
+                if not fn.endswith(".nfo"):
+                    continue
+                path = os.path.join(root, fn)
+                try:
+                    text = open(path, encoding="utf-8", errors="replace").read()
+                except Exception as e:
+                    log("read fail", path, e); stats["fail"] += 1; continue
+                if "<movie>" not in text:
+                    continue
+                num = field(text, "num")
+                changed = []
+                new_text = text
+
+                # --- actors ---
+                if "<actor>" not in new_text:
+                    site = field(new_text, "website")
+                    m = re.search(r"javdb[^/]*/v/([A-Za-z0-9]+)", site)
+                    if m:
+                        vid = m.group(1)
+                        ent = st.get("actor:" + vid) or {}
+                        if not (ent.get("na") and now - ent.get("ts", 0) < NA_RECHECK_DAYS * 86400):
+                            try:
+                                html = fetch(f"{base}/v/{vid}", cookie)
+                                names, na = extract_actors(html)
+                            except Exception as e:
+                                log("actor fetch fail", num, e); stats["fail"] += 1
+                                names, na = [], False
+                            if names:
+                                mapped, seen = [], set()
+                                for n in names:
+                                    mn = mapping.get(n, n)
+                                    if mn not in seen:
+                                        seen.add(mn); mapped.append(mn)
+                                new_text = fill_actors(new_text, mapped)
+                                changed.append("演员 " + "、".join(mapped))
+                                stats["actor_fixed"] += 1
+                                st["actor:" + vid] = {"na": False, "ts": now}
+                            elif na:
+                                st["actor:" + vid] = {"na": True, "ts": now}
+                                stats["na"] += 1
+                            time.sleep(1.5)
+
+                # --- translation ---
+                fkey = "tr:" + path
+                ent = st.get(fkey) or {}
+                retry_ok = now - ent.get("fail_ts", 0) >= FAIL_RETRY_HOURS * 3600
+                if retry_ok:
+                    title = field(new_text, "title")
+                    otitle = field(new_text, "originaltitle")
+                    tb, ob = title_body(title, num), title_body(otitle, num)
+                    k, ratio = jp_ratio(tb)
+                    need_title = bool(tb) and ((k >= 4 and ratio > 0.3) or (ob and tb == ob))
+                    plot = field(new_text, "plot")
+                    pk, pratio = jp_ratio(plot)
+                    need_plot = bool(plot) and pk >= 20 and pratio > 0.3
+                    failed = False
+                    if need_title:
+                        zh = tr.translate(tb)
+                        time.sleep(4)
+                        if zh:
+                            full = f"{num} {zh}" if num else zh
+                            new_text = set_cdata(new_text, "title", full)
+                            new_text = set_cdata(new_text, "sorttitle", full)
+                            changed.append("标题")
+                            stats["title_fixed"] += 1
+                        else:
+                            failed = True
+                    if need_plot:
+                        zh = tr.translate(plot)
+                        time.sleep(4)
+                        if zh:
+                            if not field(new_text, "originalplot"):
+                                new_text = set_cdata(new_text, "originalplot", plot)
+                            new_text = set_cdata(new_text, "plot", zh)
+                            new_text = set_cdata(new_text, "outline", zh)
+                            changed.append("简介")
+                            stats["plot_fixed"] += 1
+                        else:
+                            failed = True
+                    if failed:
+                        st[fkey] = {"fail_ts": now}
+                        stats["fail"] += 1
+                        log("translate failed (retry in 24h):", num or fn)
+                    elif fkey in st:
+                        del st[fkey]
+
+                if new_text != text:
+                    backup_once(path, text)
+                    write_nfo(path, new_text)
+                    log("fixed", num or fn, ":", ", ".join(changed))
+                    pushover(f"{num or fn}：补{'、'.join(changed)}")
+
+    save_state(st)
+    log("round done:", stats)
+
+
+def main():
+    log("metadata-fixer starting; dirs:", DIRS, "interval:", INTERVAL)
+    once = "--once" in sys.argv
+    while True:
+        try:
+            round_once()
+        except Exception as e:
+            log("round error:", e)
+        if once:
+            break
+        time.sleep(INTERVAL)
+
+
+if __name__ == "__main__":
+    main()
