@@ -274,8 +274,17 @@ def fill_actors(text, names):
         f"  <actor>\n    <name>{n}</name>\n    <type>Actor</type>\n  </actor>\n" for n in names)
     tags = "".join(f"  <tag>{n}</tag>\n" for n in names)
     genres = "".join(f"  <genre>{n}</genre>\n" for n in names)
-    new = text.replace("  <tag>", blocks + tags + "  <tag>", 1)
-    new = new.replace("  <genre>", genres + "  <genre>", 1)
+    new = text
+    if "  <tag>" in new:
+        new = new.replace("  <tag>", blocks + tags + "  <tag>", 1)
+    else:
+        # No tag anchor (some scrapers omit it): insert before </movie>
+        # instead of silently writing nothing.
+        new = new.replace("</movie>", blocks + tags + "</movie>", 1)
+    if "  <genre>" in new:
+        new = new.replace("  <genre>", genres + "  <genre>", 1)
+    else:
+        new = new.replace("</movie>", genres + "</movie>", 1)
     return new
 
 
@@ -285,7 +294,7 @@ def canonical_code(code):
     """Canonical form for exact code comparison: uppercase, [_ ] -> '-',
     leading zeros stripped from purely numeric segments, FC2-PPV-n -> FC2-n.
     Near misses (STAR-981 vs STARS-981) stay distinct."""
-    c = re.sub(r"[_\s]+", "-", (code or "").strip().upper())
+    c = re.sub(r"[._\s]+", "-", (code or "").strip().upper())
     c = re.sub(r"^FC2-PPV-(\d+)$", r"FC2-\1", c)
     parts = []
     for seg in c.split("-"):
@@ -300,7 +309,7 @@ def query_variants(num):
     out = []
     for q in (num,
               re.sub(r"^FC2-PPV-(\d+)$", r"FC2-\1", num or "", flags=re.I),
-              (num or "").replace("_", "-")):
+              re.sub(r"[._]", "-", num or "")):
         q = (q or "").strip()
         if q and q not in out:
             out.append(q)
@@ -336,7 +345,16 @@ class ActorSearcher:
 
     def _search_once(self, query):
         url = f"{self.base}/search?q={urllib.parse.quote(query)}&f=all"
-        html = fetch(url, self.cookie)
+        try:
+            html = fetch(url, self.cookie)
+        except urllib.error.HTTPError as e:
+            # JavDB answers some dotted codes (FellatioJapan.19.05.25) with a
+            # 302 redirect loop: that query has no usable result page, which
+            # is a per-code NA, not a service failure — do not trip the
+            # circuit breaker on it.
+            if e.code == 302:
+                return []
+            raise
         if "Just a moment" in html or 'type="password"' in html:
             raise SearchFailed("login wall / bot check page")
         return parse_search_results(html)
@@ -446,10 +464,14 @@ def round_once():
                                     mn = mapping.get(n, n)
                                     if mn not in seen:
                                         seen.add(mn); mapped.append(mn)
-                                new_text = fill_actors(new_text, mapped)
-                                changed.append("演员：" + trunc("、".join(mapped), 60))
-                                stats["actor_fixed"] += 1
-                                st["actor:" + vid] = {"na": False, "ts": now}
+                                filled = fill_actors(new_text, mapped)
+                                if filled != new_text:
+                                    new_text = filled
+                                    changed.append("演员：" + trunc("、".join(mapped), 60))
+                                    stats["actor_fixed"] += 1
+                                    st["actor:" + vid] = {"na": False, "ts": now}
+                                else:
+                                    log("actor fill no-op", num); stats["fail"] += 1
                             elif na:
                                 st["actor:" + vid] = {"na": True, "ts": now}
                                 stats["na"] += 1
