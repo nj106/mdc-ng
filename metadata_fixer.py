@@ -26,7 +26,7 @@ so confirmed-N/A pages and hard failures are not retried every round.
 Env: MDCNG_API, LIBRARY_DIRS, MAPPING_FILE, STATE_FILE, INTERVAL,
      PUSHOVER_TOKEN/PUSHOVER_USER (optional), HTTP(S)_PROXY.
 """
-import json, os, re, sys, time, urllib.request, urllib.error, urllib.parse
+import hashlib, json, os, re, sys, time, urllib.request, urllib.error, urllib.parse
 import xml.etree.ElementTree as ET
 
 API = os.environ.get("MDCNG_API", "http://10.10.10.50:9207")
@@ -451,10 +451,28 @@ def round_once():
                                 stats["fail"] += 1  # no NA cache on failure
                     if vid:
                         ent = st.get("actor:" + vid) or {}
-                        if not (ent.get("na") and now - ent.get("ts", 0) < NA_RECHECK_DAYS * 86400):
+                        # Detail pages sit behind login; an expired JavDB
+                        # cookie makes them 302 to /login (redirect loop for
+                        # urllib). Cache that failure 24h, keyed by cookie
+                        # fingerprint so a fresh cookie retries immediately.
+                        ck = hashlib.md5(cookie.encode()).hexdigest()[:8]
+                        detail_blocked = (
+                            (ent.get("na") and now - ent.get("ts", 0) < NA_RECHECK_DAYS * 86400)
+                            or (ent.get("ck") == ck
+                                and now - ent.get("fail_ts", 0) < FAIL_RETRY_HOURS * 3600))
+                        if not detail_blocked:
                             try:
                                 html = fetch(f"{base}/v/{vid}", cookie)
                                 names, na = extract_actors(html)
+                            except urllib.error.HTTPError as e:
+                                if e.code == 302:
+                                    log("actor detail login wall", num,
+                                        "(JavDB cookie expired?)")
+                                    st["actor:" + vid] = {"fail_ts": now, "ck": ck}
+                                else:
+                                    log("actor fetch fail", num, e)
+                                stats["fail"] += 1
+                                names, na = [], False
                             except Exception as e:
                                 log("actor fetch fail", num, e); stats["fail"] += 1
                                 names, na = [], False
