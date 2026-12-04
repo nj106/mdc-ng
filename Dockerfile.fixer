@@ -1,4 +1,0 @@
-FROM python:3.12-alpine
-COPY metadata_fixer.py /app/metadata_fixer.py
-WORKDIR /app
-CMD ["python3", "/app/metadata_fixer.py"]
