@@ -7,10 +7,13 @@ Works around two silent-failure modes of mdcng v1.36.0:
    expected row (e.g. no genres or no seller row on FC2 pages), mdcng's
    parser returns no actors. This fixer re-reads the detail page with
    label-based extraction and fills <actor> (+ tag/genre) into the NFO,
-   mapping names through mdcng's mapping_actor.xml (zh_cn). NFOs scraped
-   from other sources carry no JavDB detail link; for those the fixer
-   searches JavDB by code (exact canonical match only, 7-day NA cache,
-   per-round circuit breaker) to find the detail page first.
+   mapping names through mdcng's mapping_actor.xml (zh_cn). Actor lookup
+   is multi-source, in order: the NFO's own website link (avbase work
+   page talents, ThePornDB scene API performers, or JavDB detail), then
+   an avbase code search, then a JavDB code search (exact canonical
+   match only, 7-day NA caches, per-round budgets/circuit breaker).
+   JavDB access is gated by a cooldown (account ban) until
+   2026-12-05 23:00 CST, with gentler pacing afterwards.
 
 2. Silent translation failure: mdcng leaves title/plot in Japanese when its
    translation call fails (upstream no-response, or Gemini
@@ -26,7 +29,7 @@ so confirmed-N/A pages and hard failures are not retried every round.
 Env: MDCNG_API, LIBRARY_DIRS, MAPPING_FILE, STATE_FILE, INTERVAL,
      PUSHOVER_TOKEN/PUSHOVER_USER (optional), HTTP(S)_PROXY.
 """
-import hashlib, json, os, re, sys, time, urllib.request, urllib.error, urllib.parse
+import datetime, hashlib, json, os, re, sys, time, urllib.request, urllib.error, urllib.parse
 import xml.etree.ElementTree as ET
 
 API = os.environ.get("MDCNG_API", "http://10.10.10.50:9207")
@@ -38,6 +41,28 @@ UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
       "(KHTML, like Gecko) Chrome/131.0 Safari/537.36")
 NA_RECHECK_DAYS = 7
 FAIL_RETRY_HOURS = 24
+LOGINWALL_RETRY_HOURS = 36
+
+# The JavDB account was banned until the evening of 2026-12-05 (request
+# volume from the first actor-search rounds). Until the gate opens the
+# fixer makes no JavDB requests at all; afterwards pacing is gentler:
+# 5s after searches, 3s after detail pages, max 25 searches per round.
+JAVDB_COOLDOWN_UNTIL = datetime.datetime(
+    2026, 12, 5, 23, 0,
+    tzinfo=datetime.timezone(datetime.timedelta(hours=8))).timestamp()
+JAVDB_COOLDOWN_LABEL = "2026-12-05 23:00 CST"
+JAVDB_SEARCH_SLEEP = 5.0
+JAVDB_DETAIL_SLEEP = 3.0
+JAVDB_SEARCH_CAP = 25
+
+# Alternative actor sources (avbase / ThePornDB): 2s between requests,
+# max 30 requests per source per round.
+SOURCE_SLEEP = 2.0
+SOURCE_CAP = 30
+
+
+def javdb_cooldown_active(now=None):
+    return (time.time() if now is None else now) < JAVDB_COOLDOWN_UNTIL
 
 KANA = re.compile(r"[぀-ヿ]")
 HAN = re.compile(r"[一-鿿]")
@@ -342,8 +367,10 @@ class ActorSearcher:
         self.cookie = cookie
         self.consecutive_failures = 0
         self.tripped = False
+        self.searches = 0
 
     def _search_once(self, query):
+        self.searches += 1
         url = f"{self.base}/search?q={urllib.parse.quote(query)}&f=all"
         try:
             html = fetch(url, self.cookie)
@@ -360,12 +387,14 @@ class ActorSearcher:
         return parse_search_results(html)
 
     def search(self, num):
-        """Return (vid, status): status is hit / na / failed / tripped.
-        Only an exact canonical code match counts as a hit."""
+        """Return (vid, status): status is hit / na / failed / tripped /
+        capped. Only an exact canonical code match counts as a hit."""
         if self.tripped:
             return None, "tripped"
         target = canonical_code(num)
         for q in query_variants(num):
+            if self.searches >= JAVDB_SEARCH_CAP:
+                return None, "capped"  # deferred to next round, no NA cache
             try:
                 results = self._search_once(q)
             except Exception as e:
@@ -377,7 +406,7 @@ class ActorSearcher:
                         " skip actor search this round")
                 return None, "failed"
             self.consecutive_failures = 0
-            time.sleep(2)
+            time.sleep(JAVDB_SEARCH_SLEEP)
             for vid, code in results:
                 if canonical_code(code) == target:
                     return vid, "hit"
@@ -388,6 +417,153 @@ def search_javdb(base, cookie, num):
     """One-off exact-match JavDB search; returns vid or None."""
     vid, _status = ActorSearcher(base, cookie).search(num)
     return vid
+
+
+def javdb_detail_names(base, cookie, vid, st, now, stats, num):
+    """Fetch a JavDB detail page and return actor names (possibly empty).
+    Detail pages sit behind login; a banned/expired session makes them 302
+    to /login (redirect loop for urllib). That failure is cached 36h keyed
+    by cookie fingerprint, so a fresh cookie retries immediately; a page
+    that genuinely lists actors as N/A is cached 7 days."""
+    ent = st.get("actor:" + vid) or {}
+    ck = hashlib.md5(cookie.encode()).hexdigest()[:8]
+    blocked = (
+        (ent.get("na") and now - ent.get("ts", 0) < NA_RECHECK_DAYS * 86400)
+        or (ent.get("ck") == ck
+            and now - ent.get("fail_ts", 0) < LOGINWALL_RETRY_HOURS * 3600))
+    if blocked:
+        return []
+    try:
+        html = fetch(f"{base}/v/{vid}", cookie)
+        names, na = extract_actors(html)
+    except urllib.error.HTTPError as e:
+        if e.code == 302:
+            log("actor detail login wall", num, "(JavDB session banned/expired?)")
+            st["actor:" + vid] = {"fail_ts": now, "ck": ck}
+        else:
+            log("actor fetch fail", num, e)
+        stats["fail"] += 1
+        names, na = [], False
+    except Exception as e:
+        log("actor fetch fail", num, e); stats["fail"] += 1
+        names, na = [], False
+    time.sleep(JAVDB_DETAIL_SLEEP)
+    if names:
+        st["actor:" + vid] = {"na": False, "ts": now}
+    elif na:
+        st["actor:" + vid] = {"na": True, "ts": now}
+        stats["na"] += 1
+    return names
+
+
+# ---------- Alternative actor sources: avbase / ThePornDB ----------
+
+def extract_avbase_talents(html):
+    """Actor names from an avbase work page (/talents/ links)."""
+    names = re.findall(r'href="[^"]*/talents/[^"]*"[^>]*>([^<]+)</a>', html or "")
+    out, seen = [], set()
+    for n in names:
+        n = re.sub(r"<[^>]+>", "", n).strip()
+        if n and n not in seen:
+            seen.add(n); out.append(n)
+    return out
+
+
+def parse_avbase_search(html):
+    """Extract (slug, code) pairs from avbase search results: work links
+    look like /works/{maker}:{CODE}; the code suffix is matched exactly."""
+    slugs = re.findall(r'href="[^"]*/works/([^"/#?]+)"', html or "")
+    out, seen = [], set()
+    for slug in slugs:
+        slug = urllib.parse.unquote(slug)
+        if ":" not in slug or slug in seen:
+            continue
+        seen.add(slug)
+        out.append((slug, slug.split(":", 1)[1].strip()))
+    return out
+
+
+def avbase_work_slug(site):
+    m = re.search(r"avbase\.net/works/([^/?#\s]+)", site or "")
+    return urllib.parse.unquote(m.group(1)) if m else None
+
+
+def theporndb_slug(site):
+    m = re.search(r"theporndb\.net/scenes/([^/?#\s]+)", site or "")
+    return urllib.parse.unquote(m.group(1)) if m else None
+
+
+class SourceCapped(Exception):
+    pass
+
+
+class AvbaseClient:
+    """avbase detail/search with per-round request budget (2s spacing,
+    max SOURCE_CAP requests per round)."""
+
+    def __init__(self):
+        self.count = 0
+
+    def _get(self, url):
+        if self.count >= SOURCE_CAP:
+            raise SourceCapped()
+        self.count += 1
+        html = fetch(url)
+        time.sleep(SOURCE_SLEEP)
+        return html
+
+    def detail_names(self, slug):
+        url = "https://www.avbase.net/works/" + urllib.parse.quote(slug, safe=":")
+        return extract_avbase_talents(self._get(url))
+
+    def search_names(self, num):
+        """Return (names, status): hit / na / failed / capped. Only an
+        exact canonical match on the /works/ code suffix counts."""
+        target = canonical_code(num)
+        for q in query_variants(num):
+            try:
+                html = self._get("https://www.avbase.net/works?q="
+                                 + urllib.parse.quote(q))
+            except SourceCapped:
+                return [], "capped"
+            except Exception as e:
+                log("avbase search failed:", num, str(e)[:120])
+                return [], "failed"
+            for slug, code in parse_avbase_search(html):
+                if canonical_code(code) == target:
+                    try:
+                        names = self.detail_names(slug)
+                    except SourceCapped:
+                        return [], "capped"
+                    except Exception as e:
+                        log("avbase detail failed:", num, str(e)[:120])
+                        return [], "failed"
+                    return names, ("hit" if names else "na")
+        return [], "na"
+
+
+def theporndb_names(slug, api_key):
+    """Performer names from ThePornDB API for a scene slug."""
+    req = urllib.request.Request(
+        "https://api.theporndb.net/scenes/" + urllib.parse.quote(slug),
+        headers={"User-Agent": UA, "Authorization": "Bearer " + api_key})
+    with OP.open(req, timeout=30) as r:
+        d = json.load(r)
+    data = d.get("data") or {}
+    names = []
+    for p in data.get("performers") or []:
+        n = (p.get("name") or "").strip()
+        if n and n not in names:
+            names.append(n)
+    return names
+
+
+def theporndb_api_key(prov):
+    """Read ThePornDB api_key from mdcng provider config (never logged)."""
+    for name, cfg in ((prov.get("configs") or {}).items()):
+        if "porndb" in name.lower() and isinstance(cfg, dict):
+            return cfg.get("api_key") or ""
+    return ""
 
 
 # ---------- Round ----------
@@ -404,6 +580,12 @@ def round_once():
     stats = {"actor_fixed": 0, "title_fixed": 0, "plot_fixed": 0, "na": 0, "fail": 0}
     fixed_list = []
     searcher = ActorSearcher(base, cookie)
+    avbase = AvbaseClient()
+    tpdb_key = theporndb_api_key(prov)
+    tpdb_count = 0
+    cooldown = javdb_cooldown_active(now)
+    if cooldown:
+        log(f"javdb cooldown until {JAVDB_COOLDOWN_LABEL}")
 
     for d in DIRS:
         if not os.path.isdir(d):
@@ -423,16 +605,78 @@ def round_once():
                 changed = []
                 new_text = text
 
-                # --- actors ---
+                # --- actors (multi-source: website direct -> avbase
+                # search -> JavDB search; JavDB gated by cooldown) ---
                 if "<actor>" not in new_text:
                     site = field(new_text, "website")
-                    m = re.search(r"javdb[^/]*/v/([A-Za-z0-9]+)", site)
-                    vid = m.group(1) if m else None
-                    if not vid and num:
-                        # No JavDB detail link in the NFO: find one by code
-                        # search (exact canonical match only), cached 7 days.
+                    names, source = [], None
+
+                    # 1) direct parse of the NFO's own website link
+                    wkey = ("actorw:" + hashlib.sha1(site.encode()).hexdigest()
+                            if site else None)
+                    went = (st.get(wkey) or {}) if wkey else {}
+                    if went.get("names"):
+                        names, source = went["names"], went.get("source")
+                    elif not (went.get("na")
+                              and now - went.get("ts", 0) < NA_RECHECK_DAYS * 86400):
+                        aslug = avbase_work_slug(site)
+                        tslug = theporndb_slug(site)
+                        jm = re.search(r"javdb[^/]*/v/([A-Za-z0-9]+)", site)
+                        fetched = False
+                        if aslug:
+                            try:
+                                names = avbase.detail_names(aslug)
+                                source, fetched = "avbase", True
+                            except SourceCapped:
+                                pass
+                            except Exception as e:
+                                log("avbase detail failed:", num, str(e)[:120])
+                                stats["fail"] += 1
+                        elif tslug and tpdb_key and tpdb_count < SOURCE_CAP:
+                            tpdb_count += 1
+                            try:
+                                names = theporndb_names(tslug, tpdb_key)
+                                source, fetched = "theporndb", True
+                            except Exception as e:
+                                log("theporndb fetch failed:", num, str(e)[:120])
+                                stats["fail"] += 1
+                            time.sleep(SOURCE_SLEEP)
+                        elif jm and not cooldown:
+                            names = javdb_detail_names(base, cookie, jm.group(1),
+                                                       st, now, stats, num)
+                            source, fetched = "javdb", True
+                        if wkey and fetched:
+                            if names:
+                                st[wkey] = {"names": names, "source": source, "ts": now}
+                            else:
+                                st[wkey] = {"na": True, "ts": now}
+                                stats["na"] += 1
+
+                    # 2) avbase search by code
+                    if not names and num:
+                        akey = "avq:" + canonical_code(num)
+                        aent = st.get(akey) or {}
+                        if aent.get("names"):
+                            names, source = aent["names"], "avbase"
+                        elif not (aent.get("na")
+                                  and now - aent.get("ts", 0) < NA_RECHECK_DAYS * 86400):
+                            anames, astatus = avbase.search_names(num)
+                            if astatus == "hit":
+                                st[akey] = {"names": anames, "ts": now}
+                                names, source = anames, "avbase"
+                                log("avbase search hit", num)
+                            elif astatus == "na":
+                                st[akey] = {"na": True, "ts": now}
+                                stats["na"] += 1
+                                log("avbase search na", num)
+                            elif astatus == "failed":
+                                stats["fail"] += 1
+
+                    # 3) JavDB search by code (skipped during cooldown)
+                    if not names and num and not cooldown:
                         qkey = "actorq:" + canonical_code(num)
                         qent = st.get(qkey) or {}
+                        vid = None
                         if qent.get("vid"):
                             vid = qent["vid"]
                         elif qent.get("na") and now - qent.get("ts", 0) < NA_RECHECK_DAYS * 86400:
@@ -449,51 +693,27 @@ def round_once():
                                 log("actor search na", num)
                             elif status == "failed":
                                 stats["fail"] += 1  # no NA cache on failure
-                    if vid:
-                        ent = st.get("actor:" + vid) or {}
-                        # Detail pages sit behind login; an expired JavDB
-                        # cookie makes them 302 to /login (redirect loop for
-                        # urllib). Cache that failure 24h, keyed by cookie
-                        # fingerprint so a fresh cookie retries immediately.
-                        ck = hashlib.md5(cookie.encode()).hexdigest()[:8]
-                        detail_blocked = (
-                            (ent.get("na") and now - ent.get("ts", 0) < NA_RECHECK_DAYS * 86400)
-                            or (ent.get("ck") == ck
-                                and now - ent.get("fail_ts", 0) < FAIL_RETRY_HOURS * 3600))
-                        if not detail_blocked:
-                            try:
-                                html = fetch(f"{base}/v/{vid}", cookie)
-                                names, na = extract_actors(html)
-                            except urllib.error.HTTPError as e:
-                                if e.code == 302:
-                                    log("actor detail login wall", num,
-                                        "(JavDB cookie expired?)")
-                                    st["actor:" + vid] = {"fail_ts": now, "ck": ck}
-                                else:
-                                    log("actor fetch fail", num, e)
-                                stats["fail"] += 1
-                                names, na = [], False
-                            except Exception as e:
-                                log("actor fetch fail", num, e); stats["fail"] += 1
-                                names, na = [], False
+                        if vid:
+                            names = javdb_detail_names(base, cookie, vid,
+                                                       st, now, stats, num)
                             if names:
-                                mapped, seen = [], set()
-                                for n in names:
-                                    mn = mapping.get(n, n)
-                                    if mn not in seen:
-                                        seen.add(mn); mapped.append(mn)
-                                filled = fill_actors(new_text, mapped)
-                                if filled != new_text:
-                                    new_text = filled
-                                    changed.append("演员：" + trunc("、".join(mapped), 60))
-                                    stats["actor_fixed"] += 1
-                                    st["actor:" + vid] = {"na": False, "ts": now}
-                                else:
-                                    log("actor fill no-op", num); stats["fail"] += 1
-                            elif na:
-                                st["actor:" + vid] = {"na": True, "ts": now}
-                                stats["na"] += 1
-                            time.sleep(1.5)
+                                source = "javdb"
+
+                    if names:
+                        mapped, seen = [], set()
+                        for n in names:
+                            mn = mapping.get(n, n)
+                            if mn not in seen:
+                                seen.add(mn); mapped.append(mn)
+                        filled = fill_actors(new_text, mapped)
+                        if filled != new_text:
+                            new_text = filled
+                            changed.append("演员：" + trunc("、".join(mapped), 60))
+                            stats["actor_fixed"] += 1
+                            log(f"actor fixed {num or fn} via {source}:",
+                                "、".join(mapped))
+                        else:
+                            log("actor fill no-op", num); stats["fail"] += 1
 
                 # --- translation ---
                 fkey = "tr:" + path
