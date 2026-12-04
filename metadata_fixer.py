@@ -103,8 +103,25 @@ def save_state(st):
     os.replace(tmp, STATE)
 
 
+def pushover_creds():
+    """Reuse mdcng's own Pushover channel (NAS_MDC-NG) from its webhook config."""
+    try:
+        d = api_get("/api/config/webhook")
+        data = d.get("data") or d
+        for ep in data.get("endpoints") or []:
+            if "pushover" in (ep.get("url") or ""):
+                tpl = ep.get("body_template") or ""
+                t = re.search(r'"token"\s*:\s*"([^"]+)"', tpl) or re.search(r'token=([A-Za-z0-9]+)', tpl)
+                u = re.search(r'"user"\s*:\s*"([^"]+)"', tpl) or re.search(r'user=([A-Za-z0-9]+)', tpl)
+                if t and u:
+                    return t.group(1), u.group(1)
+    except Exception as e:
+        log("pushover creds from mdcng failed:", e)
+    return os.environ.get("PUSHOVER_TOKEN"), os.environ.get("PUSHOVER_USER")
+
+
 def pushover(msg):
-    tok, user = os.environ.get("PUSHOVER_TOKEN"), os.environ.get("PUSHOVER_USER")
+    tok, user = pushover_creds()
     if not tok or not user:
         return
     try:
