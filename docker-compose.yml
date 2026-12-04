@@ -32,3 +32,32 @@ services:
     entrypoint: ["entrypoint.sh"]
     labels:
       - "com.centurylinklabs.watchtower.enable=true"
+
+  actor-fixer:
+    image: python:3.12-alpine
+    container_name: mdc-actor-fixer
+    environment:
+      - TZ=${TZ}
+      - MDCNG_API=http://10.10.10.50:9207
+      - HTTP_PROXY=${HTTP_PROXY}
+      - HTTPS_PROXY=${HTTPS_PROXY}
+      - http_proxy=${HTTP_PROXY}
+      - https_proxy=${HTTPS_PROXY}
+      - NO_PROXY=${NO_PROXY}
+      - PUSHOVER_TOKEN=${PUSHOVER_TOKEN}
+      - PUSHOVER_USER=${PUSHOVER_USER}
+    volumes:
+      - ${MDC_AV_PATH}:/AV
+      - ${MDC_FC2_PATH}:/FC2
+      - ${MDC_PORN_GIRL_PATH}:/porn_girl
+      - ${MDC_PORN_TRAN_PATH}:/porn_tran
+      - ${MDC_CONFIG_HOST_PATH}:/config:ro
+      - actor_fixer_state:/state
+    command: ["sh", "-c", "wget -qO /tmp/actor_fixer.py https://raw.githubusercontent.com/nj106/mdc-ng/main/actor_fixer.py && exec python3 /tmp/actor_fixer.py"]
+    restart: unless-stopped
+    labels:
+      - "com.centurylinklabs.watchtower.enable=true"
+
+volumes:
+  actor_fixer_state:
+    name: actor_fixer_state
