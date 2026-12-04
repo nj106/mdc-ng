@@ -36,6 +36,7 @@ services:
   metadata-fixer:
     image: ghcr.io/nj106/mdc-metadata-fixer:latest
     container_name: mdc-metadata-fixer
+    network_mode: bridge
     environment:
       - TZ=${TZ}
       - MDCNG_API=http://10.10.10.50:9207
