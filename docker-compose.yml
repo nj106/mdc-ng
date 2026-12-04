@@ -3,7 +3,9 @@ services:
     image: mdcng/mdc:latest
     container_name: mdcng
     hostname: ${HOSTNAME}
-    network_mode: host
+    network_mode: bridge
+    ports:
+      - "10.10.10.50:9208:9208"
     environment:
       - MDC_USERNAME=${MDC_USERNAME}
       - MDC_PASSWORD=${MDC_PASSWORD}
